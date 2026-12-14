@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build output (packages are uploaded to GitHub Releases)
+dist/
+build/
+*.deb
+*.rpm
+*.AppImage
+
+# The original spacedesk Windows installer and anything extracted from it: third-party software,
+# never part of this repository (interoperability notes only, see notes/)
+*.msi
+*.cab
+*.exe
+*.dll
+*.sys
+*.cat
+*.inf
+
+# Logs and editor files
+*.log
+.idea/
+.vscode/
+.DS_Store
+
+# Claude Code / agent tools
+.claude/
+.agents/
+skills-lock.json

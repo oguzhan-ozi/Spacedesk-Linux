@@ -1,0 +1,265 @@
+"""Mutter virtual monitor (ScreenCast RecordVirtual) -> PipeWire -> raw BGRx frames (the host JPEG-encodes them).
+
+Wayland-native: no kernel module, no X11. Needs GNOME/Mutter + PipeWire + GStreamer.
+"""
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+Gst.init(None)
+MUTTER = "org.gnome.Mutter.ScreenCast"
+
+
+def _call(bus, path, iface, method, args, sig):
+    return bus.call_sync(MUTTER, path, iface, method, GLib.Variant(sig, args) if args is not None else None,
+                         None, Gio.DBusCallFlags.NONE, -1, None)
+
+
+class VirtualMonitor:
+    """Creates a virtual monitor of w x h and calls on_frame(bgrx_bytes, w, h) per captured frame (stride w*4).
+    flip: turn the picture 180° here. Use this instead of GNOME's own rotation, which leaves stale pieces of earlier
+    frames in a rotated virtual monitor's stream (observed GNOME 51: ~19% of frames with a moving window)."""
+
+    def __init__(self, width, height, fps, on_frame, flip=False):
+        self.w, self.h, self.fps, self.on_frame, self.flip = width, height, fps, on_frame, flip
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.pipeline, self.session, self.node, self._last, self._sub = None, None, None, 0.0, None
+
+    def start(self):
+        (sess,) = _call(self.bus, "/org/gnome/Mutter/ScreenCast", MUTTER, "CreateSession",
+                        ({},), "(a{sv})").unpack()
+        self.session = sess
+        (stream,) = _call(self.bus, sess, MUTTER + ".Session", "RecordVirtual",
+                          ({"cursor-mode": GLib.Variant("u", 1)},), "(a{sv})").unpack()
+        node = []
+        self.bus.signal_subscribe(MUTTER, MUTTER + ".Stream", "PipeWireStreamAdded", stream, None,
+                                  Gio.DBusSignalFlags.NONE, lambda *a: node.append(a[5].unpack()[0]))
+        _call(self.bus, sess, MUTTER + ".Session", "Start", None, None)
+        ctx = GLib.MainContext.default()
+        while not node:  # shortcut: busy-wait on the default context, fine for a daemon start
+            ctx.iteration(True)
+        self.node = node[0]
+        self._connect()
+        # observed (GNOME 51): after any monitor reconfiguration (rotating, moving, re-applying the same layout) the
+        # pipewiresrc gets no more frames, while a new consumer of the same node does; so reconnect on each change
+        self._sub = self.bus.signal_subscribe("org.gnome.Mutter.DisplayConfig", "org.gnome.Mutter.DisplayConfig",
+                                              "MonitorsChanged", "/org/gnome/Mutter/DisplayConfig", None,
+                                              Gio.DBusSignalFlags.NONE, lambda *a: GLib.timeout_add(300, self._reconnect))
+
+    def _connect(self):
+        self.pipeline = Gst.parse_launch(
+            f"pipewiresrc path={self.node} ! video/x-raw,width={self.w},height={self.h} "
+            f"! videoconvert ! video/x-raw,format=BGRx {'! videoflip method=rotate-180 ' if self.flip else ''}! appsink name=sink emit-signals=true sync=false max-buffers=1 drop=true")
+        sink = self.pipeline.get_by_name("sink")
+        sink.connect("new-sample", self._sample)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def _reconnect(self):
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self._connect()
+        return False
+
+    def _sample(self, sink):
+        # every frame is handed on: Mutter only sends frames on damage, so dropping one here could leave the viewer on
+        # a stale picture until the next change. The host paces each viewer to its own FPS and sends the newest frame.
+        buf = sink.emit("pull-sample").get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if ok:
+            self.on_frame(bytes(info.data), self.w, self.h)
+            buf.unmap(info)
+        return Gst.FlowReturn.OK
+
+    def stop(self):
+        if self._sub is not None:
+            self.bus.signal_unsubscribe(self._sub)
+            self._sub = None
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+        if self.session:
+            _call(self.bus, self.session, MUTTER + ".Session", "Stop", None, None)
+            self.session = None
+
+    def resize(self, width, height):
+        """Recreate the monitor at the viewer's resolution, as Windows does. Main-loop only (GLib.idle_add)."""
+        if (width, height) != (self.w, self.h):
+            self.stop()
+            self.w, self.h = width, height
+            self.start()
+
+
+def h264_encoder_name():
+    """NVENC if this GPU can open it, else OpenH264, else None (JPEG only)."""
+    for name in ("nvh264enc", "openh264enc"):
+        if Gst.ElementFactory.find(name):
+            p = Gst.parse_launch(f"videotestsrc num-buffers=1 ! video/x-raw,width=256,height=256 ! videoconvert ! {name} ! fakesink")
+            p.set_state(Gst.State.PLAYING)
+            msg = p.get_bus().timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+            p.set_state(Gst.State.NULL)
+            if msg and msg.type == Gst.MessageType.EOS:
+                return name
+    return None
+
+
+class H264Encoder:
+    """BGRx frames in, one Annex-B access unit out per frame (SPS/PPS before every IDR), like Windows' Media
+    Foundation encoder: Main profile, no B-frames, 1 reference, low latency, quality-driven (0x1400d3960, 0x1400d35d0,
+    SLIMftTransformBase::PropertiesSet). One per viewer: each stream must start with an IDR."""
+
+    def __init__(self, name, width, height, fps, quality):
+        self.name, self.pixels_per_s = name, width * height * fps
+        enc = (f"nvh264enc name=enc preset=p1 tune=ultra-low-latency zerolatency=true bframes=0 gop-size={fps * 10} "
+               f"rc-mode=constqp repeat-sequence-header=true ! video/x-h264,profile=main"
+               if name == "nvh264enc" else
+               # shortcut: OpenH264 has no Main profile; constrained baseline decodes everywhere Main does
+               f"openh264enc name=enc usage-type=screen complexity=low gop-size={fps * 10} rate-control=bitrate")
+        self.pipeline = Gst.parse_launch(
+            f"appsrc name=src is-live=true do-timestamp=true format=time "
+            f"caps=video/x-raw,format=BGRx,width={width},height={height},framerate={fps}/1 "
+            f"! videoconvert ! {enc} ! h264parse config-interval=-1 "
+            f"! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false")
+        self.src, self.sink = self.pipeline.get_by_name("src"), self.pipeline.get_by_name("sink")
+        self.enc = self.pipeline.get_by_name("enc")
+        self.set_quality(quality)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def set_quality(self, quality):
+        """Also while playing (adaptive quality). GUESS: 0..100 -> constant QP 40..15 for NVENC (Windows hands the
+        value to CODECAPI_AVEncCommonQuality); OpenH264 gets a bitrate of 0.12 bit/pixel at quality 60."""
+        quality = max(10, min(quality, 100))
+        if self.name == "nvh264enc":
+            qp = round(40 - quality / 4)
+            self.enc.set_property("qp-const-i", qp)
+            self.enc.set_property("qp-const-p", qp)
+        else:
+            self.enc.set_property("bitrate", int(self.pixels_per_s * 0.12 * quality / 60))
+
+    def encode(self, frame):
+        """Encoded access unit for this frame (SPS fixed for low decoder latency), or None if the encoder gave
+        nothing within a second."""
+        self.src.emit("push-buffer", Gst.Buffer.new_wrapped(frame))
+        sample = self.sink.emit("try-pull-sample", Gst.SECOND)
+        if not sample:
+            return None
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        data = bytes(info.data) if ok else None
+        if ok:
+            buf.unmap(info)
+        return fix_sps_in_au(data) if data else data
+
+    def close(self):
+        self.pipeline.set_state(Gst.State.NULL)
+
+
+class _Bits:
+    def __init__(self, data):
+        self.d, self.p = data, 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | (self.d[self.p >> 3] >> (7 - (self.p & 7)) & 1)
+            self.p += 1
+        return v
+
+    def ue(self):
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+        return (1 << z) - 1 + self.u(z)
+
+    def se(self):
+        v = self.ue()
+        return (v + 1) // 2 if v & 1 else -(v // 2)
+
+
+def _unescape(nal):
+    return nal.replace(b"\0\0\3", b"\0\0")  # shortcut: misses 00 00 03 00 00 03 overlaps, never in a short SPS
+
+
+def _escape(rbsp):
+    out, zeros = bytearray(), 0
+    for b in rbsp:
+        if zeros >= 2 and b <= 3:
+            out.append(3); zeros = 0
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return bytes(out)
+
+
+def fix_sps(nal):
+    """SPS NAL (header byte included, escaped) with VUI bitstream_restriction: max_num_reorder_frames 0 and
+    max_dec_frame_buffering = max_num_ref_frames, so a decoder shows each frame at once instead of filling its DPB
+    first (Moonlight's SPS fixup for Android decoders does the same). Unchanged if it already has one or uses
+    features this parser skips (scaling matrices, HRD)."""
+    rb = _unescape(nal)
+    b = _Bits(rb)
+    b.u(8)
+    profile = b.u(8); b.u(16); b.ue()
+    if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        if b.ue() == 3: b.u(1)
+        b.ue(); b.ue(); b.u(1)
+        if b.u(1): return nal                               # seq_scaling_matrix_present
+    b.ue()
+    poc = b.ue()
+    if poc == 0: b.ue()
+    elif poc == 1:
+        b.u(1); b.se(); b.se()
+        for _ in range(b.ue()): b.se()
+    refs = b.ue(); b.u(1); b.ue(); b.ue()
+    if not b.u(1): b.u(1)                                   # frame_mbs_only, else mb_adaptive
+    b.u(1)
+    if b.u(1): b.ue(); b.ue(); b.ue(); b.ue()               # cropping
+    vui_at = b.p
+    if b.u(1):
+        if b.u(1) and b.u(8) == 255: b.u(32)                # aspect ratio
+        if b.u(1): b.u(1)                                   # overscan
+        if b.u(1):
+            b.u(4)
+            if b.u(1): b.u(24)                              # video signal / colour description
+        if b.u(1): b.ue(); b.ue()                           # chroma location
+        if b.u(1): b.u(65)                                  # timing info
+        if b.u(1) or b.u(1): return nal                     # NAL/VCL HRD
+        b.u(1)                                              # pic_struct_present
+        if b.u(1): return nal                               # already has bitstream_restriction
+        prefix = b.p - 1
+        bits = [rb[i >> 3] >> (7 - (i & 7)) & 1 for i in range(prefix)]
+    else:
+        bits = [rb[i >> 3] >> (7 - (i & 7)) & 1 for i in range(vui_at)] + [1] + [0] * 8
+    tail = [1, 1]                                           # bitstream_restriction_flag, mv over pic boundaries
+    for v in (2, 1, 16, 16, 0, max(refs, 1)):               # bytes/pic, bits/mb, mv lengths, reorder 0, dec buffering
+        n = (v + 1).bit_length()
+        tail += [0] * (n - 1) + [int(c) for c in bin(v + 1)[2:]]
+    bits += tail + [1]                                      # rbsp stop bit
+    bits += [0] * (-len(bits) % 8)
+    return _escape(bytes(int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)))
+
+
+def fix_sps_in_au(au):
+    """Annex-B access unit with every SPS passed through fix_sps, re-joined with 4-byte start codes (SPS only comes
+    with IDR frames, so P frames return untouched after one scan)."""
+    starts = _starts(au)
+    if not any(au[j + 3] & 0x1F == 7 for j in starts):
+        return au
+    out = bytearray()
+    for k, j in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else len(au)
+        while k + 1 < len(starts) and au[end - 1] == 0:
+            end -= 1  # leading zero of the next 4-byte start code (a NAL never ends in 00)
+        nal = au[j + 3:end]
+        out += b"\0\0\0\1" + (fix_sps(nal) if nal[0] & 0x1F == 7 else nal)
+    return bytes(out)
+
+
+def _starts(au):
+    """Offsets of every 00 00 01 start code in an Annex-B buffer."""
+    out, i = [], au.find(b"\0\0\1")
+    while i >= 0:
+        out.append(i)
+        i = au.find(b"\0\0\1", i + 3)
+    return out
