@@ -2,7 +2,7 @@
 import json, os
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP_ID = "io.github.spacedesklinux"   # also the .desktop file name, so docks show the right name and icon
 ICON = "spacedesk-linux"
 NAME = "Spacedesk Linux"

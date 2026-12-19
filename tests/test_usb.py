@@ -83,4 +83,20 @@ while struct.unpack_from("<i", f)[0] == sd.T_PING: f = rd.recv(sd.HDR)
 assert struct.unpack_from("<i", f)[0] == sd.T_FRAME and rd.recv(struct.unpack_from("<i", f, 4)[0])[:2] == b"\xff\xd8"
 assert ("USB", "1-2") in host.clients
 host.stop()
+
+# release(): resets only accessories this app switched, then forgets them
+resets, real = [], (ua.devices, ua.os.open, ua.fcntl.ioctl, ua.os.close)
+ua.devices = lambda: [("/sys/x/3-5", 0x18D1, 0x2D01, set()), ("/sys/x/3-6", 0x18D1, 0x2D00, set()),
+                      ("/sys/x/3-7", 0x04E8, 0x6860, {"060101"})]
+ua.node = lambda d: d
+ua.os.open = lambda p, fl: p
+ua.fcntl.ioctl = lambda fd, code, arg: resets.append((fd, code))
+ua.os.close = lambda fd: None
+ua._ours.update({"3-5", "3-7"})
+try:
+    ua.release()
+finally:
+    ua.devices, ua.os.open, ua.fcntl.ioctl, ua.os.close = real
+assert resets == [("/sys/x/3-5", ua.USBDEVFS_RESET)] and not ua._ours, resets
+assert ua.USBDEVFS_RESET == (ord("U") << 8) | 20
 print("ok")

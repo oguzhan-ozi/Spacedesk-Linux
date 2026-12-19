@@ -8,4 +8,5 @@ cd "$(dirname "$0")/.."
 python3 packaging/build.py appdir
 TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 [ -n "$TOOL" ] || { echo "appimagetool not found: dist/AppDir is ready, package it by hand." >&2; exit 1; }
-ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream dist/AppDir dist/Spacedesk-Linux-x86_64.AppImage
+# env var, not --appimage-extract-and-run: an unpacked appimagetool (e.g. the AUR one) refuses that flag
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$TOOL" --no-appstream dist/AppDir dist/Spacedesk-Linux-x86_64.AppImage

@@ -243,7 +243,27 @@ def h264_session():
     host.stop()
 
 
+def viewer_fps():
+    """The Android app's top FPS setting (60) gets the host's capture FPS; a lower request is kept."""
+    port = free_port()
+    host = sd.Host(64, 48, log=lambda *a: None, fps=90)
+    host.start(port)
+    for asked, got in ((60, 90), (30, 30)):
+        vh = bytearray(sd.header(sd.T_IDENT, sd.IDENT_BODY, 4, 8, 0, 3, 3, 2, 60))
+        struct.pack_into("<h", vh, 0x2c, asked)
+        s = socket.create_connection(("127.0.0.1", port)); s.settimeout(3)
+        s.sendall(bytes(vh) + b"\0" * sd.IDENT_BODY)
+        recv(s, 2 * sd.HDR)
+        deadline = time.time() + 3
+        while s.getsockname() not in host.clients and time.time() < deadline: time.sleep(0.02)
+        st = host.clients[s.getsockname()]
+        assert st["fps"] == got, (asked, st["fps"])
+        s.close()
+    host.stop()
+
+
 run(False)
+viewer_fps()
 run(True)
 h264_session()
 viewer_resolution()

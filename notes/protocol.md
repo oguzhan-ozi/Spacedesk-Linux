@@ -64,7 +64,8 @@ Test setup: a 40 px bar moving on black, so only a small region is damaged each 
 NVENC SPS: Main, level 5.0, POC type 2, max_num_ref_frames 3, VUI without bitstream_restriction. capture.fix_sps adds the restriction with max_num_reorder_frames 0 and max_dec_frame_buffering = refs, like Moonlight's Android SPS fixup. ffmpeg decodes the result pixel-identically. Its effect on the tablet and phone is not measured.
 
 ## Per-viewer FPS and adaptive quality (this host)
-- Ident short 0x2c = FPS (ctor 0x1400f02b0: 0→30, 1→60, otherwise the value). Each viewer gets min(its FPS, capture FPS), always the newest frame.
+- Ident short 0x2c = FPS (ctor 0x1400f02b0: 0→30, 1→60, otherwise the value). Each viewer gets min(its FPS, capture FPS), always the newest frame; a viewer asking 60 (the Android app's highest setting) gets the capture FPS, so 90/120 Hz tablets can get more.
+- The virtual monitor's refresh rate follows the PipeWire caps' max-framerate (observed GNOME 51: 60 Hz without it, 90 Hz with 90/1).
 - GUESS, not from Windows: ACK delay > 150 ms → quality −10 (every ≥0.5 s, floor 20); ACK < 60 ms for 2 s → +5 up to the viewer's request. H.264 changes QP live, JPEG uses the new quality on the next frame.
 
 ## Android USB cable (AOAP)
@@ -77,6 +78,7 @@ OBSERVED working on 2026-12-14 with a Huawei AGS6-W09 tablet: switch → 18d1:2d
 - spacedeskDriverAndroidControl.sys 0x1400040e8: GET_PROTOCOL, then ACCESSORY_SEND_STRING index 0..5 = `datronicsoft`, `spacedesk`, `USB (spacedesk)`, `1.0`, `https://play.google.com/store/apps/details?id=ph.spacedesk.beta`, `1234`, then START (0x140003db8). The service then accepts `USB\VID_18D1&PID_2D00/2D01`.
 - L4CommunicationLinkUsb: the same spacedesk packets over the accessory's bulk endpoints, as a plain byte stream (ReceiveSynchronous 0x1400ea440 reads until N bytes). Each buffer (header, then payload) is its own bulk write (SendSynchronous 0x1400ea4f0 → PipeBulkWrite 0x1400e97d0). No TLS and no discovery on USB; the host waits for the viewer's identification.
 - Windows says "Conflicting Product … using ADB Interface (try: switch to file/photo transfer)": the phone should be in file-transfer (MTP) mode. On Linux systemd already grants the desktop user MTP devices (uaccess, 060101); the accessory-mode device needs `/etc/udev/rules.d/70-spacedesk-aoap.rules` (GUI "Kur" button).
+- Observed (Galaxy Tab, 2026-12-19): Android stays in accessory mode after the server stops, and the spacedesk app opens on a black screen. A USBDEVFS_RESET puts it back in MTP mode (18d1:2d01 → 04e8:6860), so stopping the server resets the accessories it switched (usb_aoap.release).
 
 ## Not covered
 Audio, iOS USB (usbmuxd), certificate-based TLS, multi-monitor, input injection, encoder switching (`DisplayUpdateEncoder`), `FLOW_CONTROL` window tuning, rotation.

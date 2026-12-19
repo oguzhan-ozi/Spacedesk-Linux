@@ -13,6 +13,7 @@ STRINGS = ("datronicsoft", "spacedesk", "USB (spacedesk)", "1.0",
 GET_PROTOCOL, SEND_STRING, START = 51, 52, 53          # AOAP control requests (Android accessory protocol)
 USBDEVFS_CONTROL, USBDEVFS_BULK = 0xC0185500, 0xC0185502  # _IOWR('U', 0/2, 24-byte struct) on 64-bit
 USBDEVFS_CLAIMINTERFACE, USBDEVFS_RELEASEINTERFACE = 0x8004550F, 0x80045510
+USBDEVFS_RESET = 0x5514                                # _IO('U', 20)
 SYSFS = "/sys/bus/usb/devices"
 HDR = 128
 # accessory mode (2d00-2d05) and ADB-only phones are not covered by systemd's uaccess rules; MTP/PTP (060101) already is
@@ -149,6 +150,26 @@ class UsbConn:
         os.close(self.fd)
 
 
+_ours = set()  # sysfs names of devices this app put in accessory mode
+
+
+def release():
+    """Reset our accessories so the tablets leave accessory mode. Android keeps it until the cable is pulled, and
+    meanwhile the spacedesk app opens on a black screen. observed (Galaxy Tab): after a reset it is back in MTP mode."""
+    for d, vid, pid, _ in devices():
+        name = os.path.basename(d)
+        if name in _ours and vid == AOAP_VID and pid in AOAP_PIDS:
+            try:
+                fd = os.open(node(d), os.O_RDWR)
+                try:
+                    fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass  # ENODEV: the reset itself re-enumerated it; anything else: nothing more we can do
+    _ours.clear()
+
+
 def watch(host, log, period=1.0):
     """While host.running: switch new Android phones to accessory mode and serve each accessory as a viewer."""
     tried, active, warned = set(), set(), False
@@ -161,6 +182,7 @@ def watch(host, log, period=1.0):
                 if vid == AOAP_VID and pid in AOAP_PIDS:
                     if name in active:
                         continue
+                    _ours.add(name)  # also one switched by an earlier run of the server
                     conn = UsbConn(node(d), f"{d}/{name}:1.0")  # interface 0 is the accessory (2d01 adds ADB as 1)
                     active.add(name)
                     log(f"USB {name}: accessory mode, waiting for the spacedesk app")
@@ -174,6 +196,7 @@ def watch(host, log, period=1.0):
                 elif is_android_candidate(vid, pid, ifs):
                     tried.add(key)
                     if switch_to_accessory(node(d)):
+                        _ours.add(name)  # the accessory comes back on the same port, so under the same name
                         log(f"USB {name}: switched {vid:04x}:{pid:04x} to accessory mode")
             except PermissionError:
                 tried.add(key)
@@ -184,3 +207,4 @@ def watch(host, log, period=1.0):
                 tried.add(key)
                 log(f"USB {name}: {e}")
         time.sleep(period)
+    release()  # also covers a switch that raced with the stop

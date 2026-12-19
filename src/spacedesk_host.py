@@ -320,10 +320,11 @@ class Host:
             self.log(f"{addr}: identified, protocol {major}.{minor}, client type {client}, os {os_}")
             # Observed: a real Android viewer never sends EVT_DISPLAY_SETTINGS(1), and Windows' TransmitFrame::Execute
             # (0x1400c3580) does not check the stream state, so stream from the start; type 6 still pauses/resumes.
+            # the Android app's FPS setting stops at 60 even on 90/120 Hz tablets: 60 means "as fast as you can"
             q = want["quality"] if 1 <= want["quality"] <= 100 else self.quality
             st = self.clients[addr] = {"stream": True, "acked": 0, "sent": 0, "sock": sock, "size": size,
                                        "quality": q, "q_req": q, "q_at": time.monotonic(), "inflight": collections.deque(),
-                                       "fps": min(want["fps"], self.fps), "next_at": 0.0,
+                                       "fps": self.fps if want["fps"] >= 60 else min(want["fps"], self.fps), "next_at": 0.0,
                                        "subsampling": want["subsampling"], "h264": use_h264, "idr": False}
             self.log(f"{addr}: streaming {'H.264' if use_h264 else 'JPEG'} at {st['fps']} FPS")
             threading.Thread(target=self.sender, args=(c, st), daemon=True).start()
@@ -480,6 +481,9 @@ def main():
         GLib.MainLoop().run()
     finally:
         vm.stop()
+        host.stop()
+        if o.usb:
+            usb_aoap.release()
 
 
 if __name__ == "__main__":

@@ -38,13 +38,13 @@ Descarga el paquete de tu distribución desde la página de [Releases](https://g
 **Debian / Ubuntu / Mint**
 
 ```bash
-sudo apt install ./spacedesk-linux_1.0.0_all.deb
+sudo apt install ./spacedesk-linux_1.1.0_all.deb
 ```
 
 **Fedora / openSUSE / RHEL**
 
 ```bash
-sudo dnf install ./spacedesk-linux-1.0.0-1.noarch.rpm
+sudo dnf install ./spacedesk-linux-1.1.0-1.noarch.rpm
 ```
 
 **AppImage**

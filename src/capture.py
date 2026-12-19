@@ -50,8 +50,9 @@ class VirtualMonitor:
                                               Gio.DBusSignalFlags.NONE, lambda *a: GLib.timeout_add(300, self._reconnect))
 
     def _connect(self):
+        # observed (GNOME 51): Mutter gives the virtual monitor the refresh rate of the negotiated max-framerate (60 without it)
         self.pipeline = Gst.parse_launch(
-            f"pipewiresrc path={self.node} ! video/x-raw,width={self.w},height={self.h} "
+            f"pipewiresrc path={self.node} ! video/x-raw,width={self.w},height={self.h},max-framerate={self.fps}/1 "
             f"! videoconvert ! video/x-raw,format=BGRx {'! videoflip method=rotate-180 ' if self.flip else ''}! appsink name=sink emit-signals=true sync=false max-buffers=1 drop=true")
         sink = self.pipeline.get_by_name("sink")
         sink.connect("new-sample", self._sample)

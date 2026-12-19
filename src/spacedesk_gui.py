@@ -17,7 +17,7 @@ from i18n import LANGS, set_language, t
 from tray import Tray
 
 RESOLUTIONS = ["1280x720", "1920x1080", "2560x1440", "1024x768", "2048x1536", "2560x1600", "1280x800"]
-FPS = ["15", "30", "60"]
+FPS = ["15", "30", "60", "90", "120", "144"]
 LOG_FILE = os.path.join(GLib.get_user_cache_dir(), "spacedesk-linux.log")
 
 
@@ -288,6 +288,7 @@ class Window(Adw.ApplicationWindow):
                 self.log(t("l_monitor_stop", e=e.message))
         if self.host:
             self.host.stop()
+            usb_aoap.release()  # here too, not only in the watcher: on quit its daemon thread may never get there
             self.log(t("l_stopped"))
         self.host = self.vm = None
 
