@@ -26,7 +26,7 @@ Use your Android phone or tablet as an extra monitor for Linux. **Spacedesk Linu
 
 ## Requirements
 
-- **GNOME on Wayland** (Mutter's virtual monitors) and PipeWire
+- **GNOME on Wayland** (Mutter's virtual monitors) or **KDE Plasma on Wayland** (through xdg-desktop-portal-kde), and PipeWire
 - Python 3, PyGObject, GTK 4 + libadwaita, Pillow
 - GStreamer with the base, good and PipeWire plugins; gst-plugins-bad (and an NVIDIA GPU or OpenH264) for H.264
 - The **spacedesk** viewer app on the phone or tablet ([Google Play](https://play.google.com/store/apps/details?id=ph.spacedesk.beta))
@@ -102,8 +102,8 @@ To use a device upside down, turn on **Flip (180°)** in the app and leave the d
 
 ## Limitations
 
-- Touch, pen, mouse and keyboard input from the device are not implemented yet (display only).
-- Only GNOME on Wayland is supported (no KDE Plasma or wlroots compositors yet).
+- Touch input works on KDE Plasma 6.5+ only (off by default, as mouse: tap, drag, hold, two-finger scroll). Pen, mouse and keyboard input from the device are not implemented yet.
+- KDE Plasma (Wayland): KDE asks for permission each time the server starts (before Plasma 6.6, pick "New Virtual Output"). The monitor is 1920x1080 and scaled to the device. wlroots compositors are not supported yet.
 - No audio; no iPhone/iPad USB mode; only 180° rotation (no portrait).
 - Tested with Android devices only.
 

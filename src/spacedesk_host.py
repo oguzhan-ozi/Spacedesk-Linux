@@ -24,6 +24,12 @@ FRAGMENTS = 4
 # (at most every 0.5 s, not under Q_MIN); ACKs faster than ACK_FAST_S for 2 s -> +5, up to what the viewer asked for.
 # INFERRED: one ACK per frame (observed: 100 four-fragment JPEG frames sent, 98 acked).
 ACK_SLOW_S, ACK_FAST_S, Q_MIN = 0.15, 0.06, 20
+# Observed: a hardware H.264 decoder can hold back its first pictures until more input arrives. A still screen sends no
+# more frames, so the viewer stayed black; after each change the last picture is sent this many times more (tiny P frames).
+H264_REPEATS = 20
+# Observed: the viewer can miss the first key frame while it sets up its decoder, and then shows only the parts that
+# change, on black. So complete pictures are sent again this many seconds after the start, then every KEY_EVERY_S.
+KEY_AT_S, KEY_EVERY_S = (0.5, 1.5, 3, 6), 10
 PING_IDLE_S = 2                   # GUESS: Windows' idle interval comes from a notification, value not found
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"        # VERIFIED (RFC 6455)
 PSK_PAD = "1A" * 16               # VERIFIED: 0x1403ffd18, appended to the password at 0x14008cbb8
@@ -234,6 +240,7 @@ class Host:
         self.cond = threading.Condition()
         self.clients = {}   # addr -> session state, read by the GUI
         self.running = False
+        self.touch = lambda: None  # -> touch.TouchMouse while touch input is on
 
     def on_frame(self, data, w, h):
         """Raw BGRx frame (stride w*4) from the virtual monitor."""
@@ -265,13 +272,16 @@ class Host:
 
     def serve_discovery(self, u, port):
         reply = discovery_reply(socket.gethostname(), port, encrypted=self.tls is not None)
+        seen = None
         with u:
             while self.running:
                 try: d, addr = u.recvfrom(1024)
                 except TimeoutError: continue
                 if d.startswith(DISCOVERY_TOKEN):
                     u.sendto(reply, addr)
-                    self.log(f"{addr}: discovery, replied")
+                    if addr != seen:  # a viewer asks many times a second while its list is open
+                        self.log(f"{addr}: discovery, replied")
+                    seen = addr
                 else:  # real viewers are untested: show what they send
                     self.log(f"{addr}: unknown UDP ({len(d)} B): {d[:48]!r}")
 
@@ -336,7 +346,7 @@ class Host:
                 if t == T_PING and not st.get("pinged"):
                     st["pinged"] = True
                     self.log(f"{addr}: <- first ping, fields {list(struct.unpack_from('<4i', h, 8))}")
-                if t not in (T_ACK, T_PING):  # shortcut: diagnostic log of viewer packets, drop when protocol is settled
+                if t not in (T_ACK, T_PING, T_TOUCH):  # shortcut: diagnostic log of viewer packets, drop when protocol is settled
                     self.log(f"{addr}: <- type {t} len {n} fields {list(struct.unpack_from('<8i', h, 8))}")
                 if t == T_EVT_SETTINGS:
                     st["stream"] = struct.unpack_from("<i", h, 8)[0] == 1   # VERIFIED: 1 start / 2 stop
@@ -351,7 +361,15 @@ class Host:
                         self.cond.notify_all()
                     if st["acked"] == 1:
                         self.log(f"{addr}: viewer acknowledged the first frame")
-                elif t in (T_MOUSE, T_KEY, T_TOUCH, T_PEN, T_ROT, T_PING):
+                elif t == T_TOUCH:
+                    # VERIFIED (viewer log): x, y, picture width, height, then int16 action and int16 finger
+                    x, y, rx, ry, action, finger = struct.unpack_from("<4i2h", h, 8)
+                    if (mouse := self.touch()):
+                        mouse.event(action, finger, x, y, rx, ry)
+                    elif not st.get("touched"):
+                        st["touched"] = True
+                        self.log(f"{addr}: touch ignored, touch input is off")
+                elif t in (T_MOUSE, T_KEY, T_PEN, T_ROT, T_PING):
                     pass  # shortcut: input injection not implemented, see notes/protocol.md
                 else:
                     self.log(f"{addr}: unknown header type {t}")
@@ -365,12 +383,31 @@ class Host:
             st = self.clients.pop(addr, None)
             if st:
                 st["stream"] = None
+                if (mouse := self.touch()):
+                    mouse.reset()
                 self.log(f"{addr}: disconnected")
             sock.close()
+
+    @staticmethod
+    def key_due(st):
+        """Is it time for another complete picture? (H.264 only; a still screen gets just the first few.)"""
+        return bool(st["h264"] and st.get("keys") and time.monotonic() >= st["keys"][0])
+
+    def stats(self, st, info):
+        """One log line per 5 s of streaming, to see which step is slow."""
+        now = time.monotonic()
+        t, sent, seq, enc_s = st.setdefault("mark", (now, st["sent"], self.seq, 0))
+        if now - t >= 5:
+            n = max(st["sent"] - sent, 1)
+            self.log(f"{n / (now - t):.0f} FPS sent, {(self.seq - seq) / (now - t):.0f} captured, "
+                     f"encode {(st.get('enc_s', 0) - enc_s) / n * 1000:.0f} ms, ACK {st.get('ack_s', 0) * 1000:.0f} ms"
+                     + (f", {info}" if info else ""))
+            st["mark"] = (now, st["sent"], self.seq, st.get("enc_s", 0))
 
     def adapt(self, addr, st, delay):
         """Quality follows the link: lower when ACKs come late (frames queuing), back up when they are quick."""
         now, q = time.monotonic(), st["quality"]
+        st["ack_s"] = delay
         if delay > ACK_SLOW_S and q > Q_MIN and now - st["q_at"] > 0.5:
             st["quality"] = max(Q_MIN, q - 10)
         elif delay < ACK_FAST_S and q < st["q_req"] and now - st["q_at"] > 2:
@@ -390,7 +427,7 @@ class Host:
                     sent_at = time.monotonic()
                 with self.cond:
                     # a frame from a monitor of another size (before/while resizing) is never sent
-                    ready = lambda: (self.frame and (self.seq != last or st["idr"]) and self.frame[1:] == st["size"])
+                    ready = lambda: (self.frame and (self.seq != last or st["idr"] or st.get("repeat") or self.key_due(st)) and self.frame[1:] == st["size"])
                     if not self.cond.wait_for(lambda: st["stream"] is None or (st["stream"] and ready() and st["sent"] - st["acked"] < self.window), timeout=1):
                         if st["sent"] - st["acked"] >= self.window:
                             st["acked"] = st["sent"]  # like WaitForAcknowledge (0x1400f0660): on timeout, go on
@@ -404,8 +441,23 @@ class Host:
                     if self.frame[1:] != st["size"]: continue
                     (frame, w, h), last = self.frame, self.seq
                 st["next_at"] = time.monotonic() + 1 / st["fps"]
-                band = dirty_rows(st.get("prev"), frame, w * 4)
-                if band is None:
+                in_gst = hasattr(frame, "bytes")  # capture.Frame: only sent on changes, so no pixel comparison for H.264
+                if in_gst and not st["h264"]:
+                    frame = frame.bytes()
+                band = ((None if frame is st.get("prev") else (0, h)) if in_gst and st["h264"]
+                        else dirty_rows(st.get("prev"), frame, w * 4))
+                key = self.key_due(st)
+                if not key and st["h264"] and band is not None and not st.get("keys"):
+                    key = time.monotonic() >= st.get("key_last", 0) + KEY_EVERY_S
+                if key and st.get("enc") and not st["idr"]:
+                    st["enc"].force_key()
+                    st["keys"], st["key_last"] = st.get("keys", [])[1:], time.monotonic()
+                    st["repeat"] = H264_REPEATS
+                elif band is not None:
+                    st["repeat"] = H264_REPEATS if st["h264"] else 0
+                elif st.get("repeat"):
+                    st["repeat"] -= 1
+                else:
                     continue  # nothing changed since this viewer's last frame
                 st["prev"] = frame
                 if st["h264"]:
@@ -420,10 +472,13 @@ class Host:
                             st["h264"], st["enc"], st["prev"] = False, None, None
                             continue
                         st["enc_size"], st["idr"] = (w, h), False
+                        st["keys"] = [time.monotonic() + s for s in KEY_AT_S]
                     if st["enc_q"] != st["quality"]:
                         enc.set_quality(st["quality"])
                         st["enc_q"] = st["quality"]
+                    t0 = time.monotonic()
                     au = enc.encode(frame)
+                    st["enc_s"] = st.get("enc_s", 0) + time.monotonic() - t0
                     if not au:
                         self.log("H.264 encoder returned nothing; restarting it")
                         st["idr"] = True
@@ -440,6 +495,7 @@ class Host:
                 with self.cond:
                     st["sent"] += 1
                     st["inflight"].append(time.monotonic())
+                self.stats(st, getattr(frame, "info", ""))
                 if st["sent"] in (1, 10, 100, 1000):
                     self.log(f"frames sent {st['sent']}, acked {st['acked']} ({w}x{h}, "
                              f"{'H.264' if st['h264'] else f'{FRAGMENTS} JPEG fragments'}, "
@@ -461,6 +517,7 @@ def main():
     a.add_argument("--usb", action="store_true", help="also serve Android phones on a USB cable (AOAP)")
     a.add_argument("--no-h264", action="store_true", help="always send JPEG, even to viewers that ask for H.264")
     a.add_argument("--flip", action="store_true", help="turn the picture 180° (use instead of GNOME's rotation)")
+    a.add_argument("--touch", action="store_true", help="let viewers control the mouse by touch (KDE Plasma 6.5+)")
     o = a.parse_args()
     from gi.repository import GLib
     from capture import H264Encoder, VirtualMonitor, h264_encoder_name
@@ -474,8 +531,9 @@ def main():
     if o.usb:
         import usb_aoap
         threading.Thread(target=usb_aoap.watch, args=(host, print), daemon=True).start()
-    vm = VirtualMonitor(o.width, o.height, o.fps, host.on_frame, o.flip)
+    vm = VirtualMonitor(o.width, o.height, o.fps, host.on_frame, o.flip, touch=o.touch)
     vm.start()
+    host.touch = lambda: getattr(vm, "touch", None)
     print(f"spacedesk host on :{o.port}, virtual monitor {o.width}x{o.height}")
     try:
         GLib.MainLoop().run()

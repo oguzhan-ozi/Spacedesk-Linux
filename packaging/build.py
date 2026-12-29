@@ -14,16 +14,17 @@ from config import APP_ID, __version__ as VERSION  # noqa: E402
 from usb_aoap import UDEV_RULE  # noqa: E402
 
 NAME = "spacedesk-linux"
-SUMMARY = "Use Android phones and tablets as extra monitors on GNOME (unofficial spacedesk server)"
-DESC = ("Creates a virtual monitor on GNOME/Wayland and streams it to the spacedesk Android viewer over Wi-Fi "
+SUMMARY = "Use Android phones and tablets as extra monitors on GNOME or KDE Plasma (unofficial spacedesk server)"
+DESC = ("Creates a virtual monitor on GNOME or KDE Plasma (Wayland) and streams it to the spacedesk Android viewer over Wi-Fi "
         "or a USB cable, with H.264 (NVENC/OpenH264) or JPEG. Runs in the background with a tray icon. "
         "Unofficial, not affiliated with datronicsoft.")
 LICENSE = "MIT"
 URL = "https://github.com/oguzhan-ozi/Spacedesk-Linux"
 MAINT = "Oğuzhan Arslan <oguzhan-ozi@users.noreply.github.com>"
 DEB_DEPENDS = ("python3 (>= 3.9), python3-gi, python3-pil, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gstreamer-1.0, "
-               "gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire")
-DEB_RECOMMENDS = "gstreamer1.0-plugins-bad"
+               "gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire, "
+               "gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly")
+DEB_RECOMMENDS = "intel-media-va-driver"
 RPM_REQUIRES = ["python3", "python3-gobject", "python3-pillow", "gtk4", "libadwaita", "gstreamer1-plugins-base",
                 "gstreamer1-plugins-good", "pipewire-gstreamer"]
 RPM_RECOMMENDS = ["gstreamer1-plugins-bad-free", "gstreamer1-plugin-openh264"]
