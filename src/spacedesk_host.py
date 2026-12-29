@@ -371,9 +371,21 @@ class Host:
                 self.log(f"{addr}: disconnected")
             sock.close()
 
+    def stats(self, st, info):
+        """One log line per 5 s of streaming, to see which step is slow."""
+        now = time.monotonic()
+        t, sent, seq, enc_s = st.setdefault("mark", (now, st["sent"], self.seq, 0))
+        if now - t >= 5:
+            n = max(st["sent"] - sent, 1)
+            self.log(f"{n / (now - t):.0f} FPS sent, {(self.seq - seq) / (now - t):.0f} captured, "
+                     f"encode {(st.get('enc_s', 0) - enc_s) / n * 1000:.0f} ms, ACK {st.get('ack_s', 0) * 1000:.0f} ms"
+                     + (f", {info}" if info else ""))
+            st["mark"] = (now, st["sent"], self.seq, st.get("enc_s", 0))
+
     def adapt(self, addr, st, delay):
         """Quality follows the link: lower when ACKs come late (frames queuing), back up when they are quick."""
         now, q = time.monotonic(), st["quality"]
+        st["ack_s"] = delay
         if delay > ACK_SLOW_S and q > Q_MIN and now - st["q_at"] > 0.5:
             st["quality"] = max(Q_MIN, q - 10)
         elif delay < ACK_FAST_S and q < st["q_req"] and now - st["q_at"] > 2:
@@ -407,7 +419,11 @@ class Host:
                     if self.frame[1:] != st["size"]: continue
                     (frame, w, h), last = self.frame, self.seq
                 st["next_at"] = time.monotonic() + 1 / st["fps"]
-                band = dirty_rows(st.get("prev"), frame, w * 4)
+                in_gst = hasattr(frame, "bytes")  # capture.Frame: only sent on changes, so no pixel comparison for H.264
+                if in_gst and not st["h264"]:
+                    frame = frame.bytes()
+                band = ((None if frame is st.get("prev") else (0, h)) if in_gst and st["h264"]
+                        else dirty_rows(st.get("prev"), frame, w * 4))
                 if band is not None:
                     st["repeat"] = H264_REPEATS if st["h264"] else 0
                 elif st.get("repeat"):
@@ -430,7 +446,9 @@ class Host:
                     if st["enc_q"] != st["quality"]:
                         enc.set_quality(st["quality"])
                         st["enc_q"] = st["quality"]
+                    t0 = time.monotonic()
                     au = enc.encode(frame)
+                    st["enc_s"] = st.get("enc_s", 0) + time.monotonic() - t0
                     if not au:
                         self.log("H.264 encoder returned nothing; restarting it")
                         st["idr"] = True
@@ -447,6 +465,7 @@ class Host:
                 with self.cond:
                     st["sent"] += 1
                     st["inflight"].append(time.monotonic())
+                self.stats(st, getattr(frame, "info", ""))
                 if st["sent"] in (1, 10, 100, 1000):
                     self.log(f"frames sent {st['sent']}, acked {st['acked']} ({w}x{h}, "
                              f"{'H.264' if st['h264'] else f'{FRAGMENTS} JPEG fragments'}, "

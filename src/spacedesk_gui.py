@@ -192,6 +192,7 @@ class Window(Adw.ApplicationWindow):
         w, h = map(int, RESOLUTIONS[self.res.get_selected()].split("x"))
         fps, port = int(FPS[self.fps.get_selected()]), int(self.port.get_value())
         password = self.pw.get_text().strip().upper() if self.pw_on.get_active() else None
+        self.log(f"{config.NAME} {config.__version__}")
         try:
             enc = h264 = None
             if self.h264_on.get_active():

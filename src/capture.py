@@ -93,6 +93,21 @@ class MutterMonitor:
             self.start()
 
 
+class Frame:
+    """A picture that stays in GStreamer memory: the H.264 encoder takes the buffer itself, only JPEG needs bytes."""
+
+    def __init__(self, buffer, info=""):
+        self.buffer, self.info, self._bytes = buffer, info, None
+
+    def bytes(self):
+        if self._bytes is None:
+            ok, m = self.buffer.map(Gst.MapFlags.READ)
+            if ok:
+                self._bytes = bytes(m.data)
+                self.buffer.unmap(m)
+        return self._bytes or b""
+
+
 class PortalMonitor:
     """Same interface as MutterMonitor, for KDE Plasma (Wayland), through the desktop's own screen-share portal: KDE
     asks the user for permission each time the server starts. The virtual monitor is created once, at the size KDE
@@ -104,6 +119,7 @@ class PortalMonitor:
         self.w, self.h, self.fps, self.on_frame, self.flip = width, height, fps, on_frame, flip
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.pipeline = self.session = self.node = self._watch = self._last = None
+        self._info = ""
         self._n, self._cancelled = 0, False
 
     def _request(self, method, sig, *args, **opts):
@@ -157,7 +173,7 @@ class PortalMonitor:
             f"pipewiresrc fd={self.fd} path={self.node} ! video/x-raw ! videoconvert ! video/x-raw,format=BGRx "
             f"! appsink name=raw emit-signals=true sync=false async=false max-buffers=1 drop=true "
             f"appsrc name=in is-live=true do-timestamp=true format=time max-buffers=1 leaky-type=downstream "
-            f"! videoscale add-borders=true "
+            f"! videoscale add-borders=true n-threads=4 "
             f"! capsfilter name=size caps={self._caps()} "
             f"{'! videoflip method=rotate-180 ' if self.flip else ''}"
             f"! appsink name=sink emit-signals=true sync=false async=false max-buffers=1 drop=true")
@@ -194,7 +210,10 @@ class PortalMonitor:
     def _raw(self, sink):
         sample = sink.emit("pull-sample")
         # a copy, so KWin gets its buffer back; no timestamps, the scaler branch sets its own
-        buf = sample.get_buffer().copy_deep()
+        src, t0 = sample.get_buffer(), time.monotonic()
+        buf = src.copy_deep()
+        kind = src.peek_memory(0).allocator
+        self._info = f"{kind.mem_type if kind else '?'} copy {(time.monotonic() - t0) * 1000:.0f} ms"
         buf.pts = buf.dts = buf.duration = Gst.CLOCK_TIME_NONE
         self._last = Gst.Sample.new(buf, sample.get_caps(), None, None)
         self._scaler.emit("push-sample", self._last)
@@ -203,10 +222,7 @@ class PortalMonitor:
     def _sample(self, sink):
         sample = sink.emit("pull-sample")
         size = sample.get_caps().get_structure(0)  # the frame's own size: it may predate a resize
-        ok, info = sample.get_buffer().map(Gst.MapFlags.READ)
-        if ok:
-            self.on_frame(bytes(info.data), size.get_value("width"), size.get_value("height"))
-            sample.get_buffer().unmap(info)
+        self.on_frame(Frame(sample.get_buffer(), self._info), size.get_value("width"), size.get_value("height"))
         return Gst.FlowReturn.OK
 
     def resize(self, width, height):
@@ -237,15 +253,23 @@ def VirtualMonitor(*args, **kw):
 
 
 def h264_encoder_name():
-    """NVENC if this GPU can open it, else OpenH264, else None (JPEG only)."""
-    for name in ("nvh264enc", "openh264enc"):
-        if Gst.ElementFactory.find(name):
-            p = Gst.parse_launch(f"videotestsrc num-buffers=1 ! video/x-raw,width=256,height=256 ! videoconvert ! {name} ! fakesink")
-            p.set_state(Gst.State.PLAYING)
-            msg = p.get_bus().timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
-            p.set_state(Gst.State.NULL)
-            if msg and msg.type == Gst.MessageType.EOS:
+    """The first encoder that really works here: it must hand back every frame at once, or the picture would lag.
+    x264 is about twice as fast as OpenH264. SPACEDESK_ENCODER=vah264enc tries Intel/AMD hardware (VA-API) instead."""
+    names = ("nvh264enc", "x264enc", "vah264enc", "vah264lpenc", "openh264enc")
+    forced = os.environ.get("SPACEDESK_ENCODER")
+    for name in ([forced] if forced in names else []) + list(names):
+        if not Gst.ElementFactory.find(name):
+            continue
+        enc = None
+        try:
+            enc = H264Encoder(name, 1280, 720, 30, 60)
+            if all(enc.encode(bytes([40 * i]) * (1280 * 720 * 4)) for i in range(4)):
                 return name
+        except (GLib.Error, TypeError, AttributeError):
+            pass
+        finally:
+            if enc:
+                enc.close()
     return None
 
 
@@ -259,12 +283,18 @@ class H264Encoder:
         enc = (f"nvh264enc name=enc preset=p1 tune=ultra-low-latency zerolatency=true bframes=0 gop-size={fps * 10} "
                f"rc-mode=constqp repeat-sequence-header=true ! video/x-h264,profile=main"
                if name == "nvh264enc" else
+               f"x264enc name=enc tune=zerolatency speed-preset=ultrafast bframes=0 ref=1 key-int-max={fps * 10} "
+               f"vbv-buf-capacity=200 ! video/x-h264,profile=constrained-baseline"
+               if name == "x264enc" else
+               f"{name} name=enc rate-control=cqp b-frames=0 ref-frames=1 target-usage=7 "
+               f"key-int-max={min(fps * 10, 1024)} ! video/x-h264,profile=main"
+               if name.startswith("vah264") else
                # shortcut: OpenH264 has no Main profile; constrained baseline decodes everywhere Main does
                f"openh264enc name=enc usage-type=screen complexity=low gop-size={fps * 10} rate-control=bitrate")
         self.pipeline = Gst.parse_launch(
             f"appsrc name=src is-live=true do-timestamp=true format=time "
             f"caps=video/x-raw,format=BGRx,width={width},height={height},framerate={fps}/1 "
-            f"! videoconvert ! {enc} ! h264parse config-interval=-1 "
+            f"! videoconvert n-threads=4 ! {enc} ! h264parse config-interval=-1 "
             f"! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false")
         self.src, self.sink = self.pipeline.get_by_name("src"), self.pipeline.get_by_name("sink")
         self.enc = self.pipeline.get_by_name("enc")
@@ -279,13 +309,24 @@ class H264Encoder:
             qp = round(40 - quality / 4)
             self.enc.set_property("qp-const-i", qp)
             self.enc.set_property("qp-const-p", qp)
+        elif self.name.startswith("vah264"):
+            qp = round(40 - quality / 4)
+            self.enc.set_property("qpi", qp)
+            self.enc.set_property("qpp", qp)
+        elif self.name == "x264enc":
+            self.enc.set_property("bitrate", max(500, int(self.pixels_per_s * 0.12 * quality / 60 / 1000)))  # kbit/s
         else:
             self.enc.set_property("bitrate", int(self.pixels_per_s * 0.12 * quality / 60))
 
     def encode(self, frame):
         """Encoded access unit for this frame (SPS fixed for low decoder latency), or None if the encoder gave
         nothing within a second."""
-        self.src.emit("push-buffer", Gst.Buffer.new_wrapped(frame))
+        if isinstance(frame, Frame):
+            buf = frame.buffer.copy()  # shares the pixels
+            buf.pts = buf.dts = buf.duration = Gst.CLOCK_TIME_NONE
+        else:
+            buf = Gst.Buffer.new_wrapped(frame)
+        self.src.emit("push-buffer", buf)
         sample = self.sink.emit("try-pull-sample", Gst.SECOND)
         if not sample:
             return None

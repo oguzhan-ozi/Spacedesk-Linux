@@ -22,8 +22,9 @@ LICENSE = "MIT"
 URL = "https://github.com/oguzhan-ozi/Spacedesk-Linux"
 MAINT = "Oğuzhan Arslan <oguzhan-ozi@users.noreply.github.com>"
 DEB_DEPENDS = ("python3 (>= 3.9), python3-gi, python3-pil, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gstreamer-1.0, "
-               "gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire")
-DEB_RECOMMENDS = "gstreamer1.0-plugins-bad"
+               "gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire, "
+               "gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly")
+DEB_RECOMMENDS = "intel-media-va-driver"
 RPM_REQUIRES = ["python3", "python3-gobject", "python3-pillow", "gtk4", "libadwaita", "gstreamer1-plugins-base",
                 "gstreamer1-plugins-good", "pipewire-gstreamer"]
 RPM_RECOMMENDS = ["gstreamer1-plugins-bad-free", "gstreamer1-plugin-openh264"]
