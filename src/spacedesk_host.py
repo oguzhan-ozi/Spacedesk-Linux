@@ -24,6 +24,9 @@ FRAGMENTS = 4
 # (at most every 0.5 s, not under Q_MIN); ACKs faster than ACK_FAST_S for 2 s -> +5, up to what the viewer asked for.
 # INFERRED: one ACK per frame (observed: 100 four-fragment JPEG frames sent, 98 acked).
 ACK_SLOW_S, ACK_FAST_S, Q_MIN = 0.15, 0.06, 20
+# Observed: a hardware H.264 decoder can hold back its first pictures until more input arrives. A still screen sends no
+# more frames, so the viewer stayed black; after each change the last picture is sent this many times more (tiny P frames).
+H264_REPEATS = 20
 PING_IDLE_S = 2                   # GUESS: Windows' idle interval comes from a notification, value not found
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"        # VERIFIED (RFC 6455)
 PSK_PAD = "1A" * 16               # VERIFIED: 0x1403ffd18, appended to the password at 0x14008cbb8
@@ -390,7 +393,7 @@ class Host:
                     sent_at = time.monotonic()
                 with self.cond:
                     # a frame from a monitor of another size (before/while resizing) is never sent
-                    ready = lambda: (self.frame and (self.seq != last or st["idr"]) and self.frame[1:] == st["size"])
+                    ready = lambda: (self.frame and (self.seq != last or st["idr"] or st.get("repeat")) and self.frame[1:] == st["size"])
                     if not self.cond.wait_for(lambda: st["stream"] is None or (st["stream"] and ready() and st["sent"] - st["acked"] < self.window), timeout=1):
                         if st["sent"] - st["acked"] >= self.window:
                             st["acked"] = st["sent"]  # like WaitForAcknowledge (0x1400f0660): on timeout, go on
@@ -405,7 +408,11 @@ class Host:
                     (frame, w, h), last = self.frame, self.seq
                 st["next_at"] = time.monotonic() + 1 / st["fps"]
                 band = dirty_rows(st.get("prev"), frame, w * 4)
-                if band is None:
+                if band is not None:
+                    st["repeat"] = H264_REPEATS if st["h264"] else 0
+                elif st.get("repeat"):
+                    st["repeat"] -= 1
+                else:
                     continue  # nothing changed since this viewer's last frame
                 st["prev"] = frame
                 if st["h264"]:
