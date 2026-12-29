@@ -103,7 +103,7 @@ class PortalMonitor:
     def __init__(self, width, height, fps, on_frame, flip=False):
         self.w, self.h, self.fps, self.on_frame, self.flip = width, height, fps, on_frame, flip
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self.pipeline = self.session = self.node = self._watch = None
+        self.pipeline = self.session = self.node = self._watch = self._last = None
         self._n, self._cancelled = 0, False
 
     def _request(self, method, sig, *args, **opts):
@@ -151,12 +151,18 @@ class PortalMonitor:
             self.BUS, self.PATH, self.CAST, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (self.session, {})), None,
             Gio.DBusCallFlags.NONE, -1, None, None)
         self.fd = fds.get(ret.unpack()[0])
-        # KWin sends frames on damage only and at its own size; the host paces each viewer to its FPS
+        # Two branches: KWin's frames as they come (on damage only, at its own size), then the scaler. The last frame is
+        # kept in between: a still screen sends no more, and a viewer with another size needs that picture again.
         self.pipeline = Gst.parse_launch(
-            f"pipewiresrc fd={self.fd} path={self.node} ! video/x-raw ! videoconvert ! videoscale add-borders=true "
+            f"pipewiresrc fd={self.fd} path={self.node} ! video/x-raw ! videoconvert ! video/x-raw,format=BGRx "
+            f"! appsink name=raw emit-signals=true sync=false async=false max-buffers=1 drop=true "
+            f"appsrc name=in is-live=true do-timestamp=true format=time max-buffers=1 leaky-type=downstream "
+            f"! videoscale add-borders=true "
             f"! capsfilter name=size caps={self._caps()} "
             f"{'! videoflip method=rotate-180 ' if self.flip else ''}"
-            f"! appsink name=sink emit-signals=true sync=false max-buffers=1 drop=true")
+            f"! appsink name=sink emit-signals=true sync=false async=false max-buffers=1 drop=true")
+        self._scaler = self.pipeline.get_by_name("in")
+        self.pipeline.get_by_name("raw").connect("new-sample", self._raw)
         self.pipeline.get_by_name("sink").connect("new-sample", self._sample)
         self.pipeline.set_state(Gst.State.PLAYING)
         self._watch = GLib.timeout_add(1000, self._check)
@@ -185,6 +191,15 @@ class PortalMonitor:
     def _caps(self):
         return f"video/x-raw,format=BGRx,width={self.w},height={self.h},pixel-aspect-ratio=1/1"
 
+    def _raw(self, sink):
+        sample = sink.emit("pull-sample")
+        # a copy, so KWin gets its buffer back; no timestamps, the scaler branch sets its own
+        buf = sample.get_buffer().copy_deep()
+        buf.pts = buf.dts = buf.duration = Gst.CLOCK_TIME_NONE
+        self._last = Gst.Sample.new(buf, sample.get_caps(), None, None)
+        self._scaler.emit("push-sample", self._last)
+        return Gst.FlowReturn.OK
+
     def _sample(self, sink):
         sample = sink.emit("pull-sample")
         size = sample.get_caps().get_structure(0)  # the frame's own size: it may predate a resize
@@ -200,6 +215,8 @@ class PortalMonitor:
             self.w, self.h = width, height
             if self.pipeline:
                 self.pipeline.get_by_name("size").set_property("caps", Gst.Caps.from_string(self._caps()))
+                if self._last:
+                    self._scaler.emit("push-sample", self._last)
 
     def stop(self):
         self._cancelled = True
