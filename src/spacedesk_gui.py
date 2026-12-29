@@ -82,7 +82,9 @@ class Window(Adw.ApplicationWindow):
         self.port.set_value(PORT)
         self.h264_on = Adw.SwitchRow(title="H.264", subtitle=t("h264_sub"), active=True)
         self.flip = Adw.SwitchRow(title=t("flip"), subtitle=t("flip_sub"))
-        for r in (self.res, self.fps, self.quality, self.h264_on, self.flip, self.port):
+        self.touch = Adw.SwitchRow(title=t("touch"), subtitle=t("touch_sub"), active=app.cfg["touch"])
+        self.touch.connect("notify::active", lambda *_: app.set_option("touch", self.touch.get_active()))
+        for r in (self.res, self.fps, self.quality, self.h264_on, self.flip, self.touch, self.port):
             self.settings.add(r)
         page.add(self.settings)
 
@@ -213,8 +215,13 @@ class Window(Adw.ApplicationWindow):
             return self.fail(t("e_port", p=port, e=e.strerror))
         try:
             from capture import VirtualMonitor  # imported late: GStreamer init is slow and may be missing
-            self.vm = VirtualMonitor(w, h, fps, self.host.on_frame, self.flip.get_active())
+            self.vm = VirtualMonitor(w, h, fps, self.host.on_frame, self.flip.get_active(),
+                                     touch=self.touch.get_active())
             self.vm.start()
+            vm = self.vm
+            self.host.touch = lambda: getattr(vm, "touch", None)
+            if self.touch.get_active():
+                self.log(t("l_touch_on") if self.host.touch() else t("l_touch_no"))
         except (ImportError, ValueError, GLib.Error) as e:
             return self.fail(t("e_monitor", e=e))
         if self.usb_on.get_active():

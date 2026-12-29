@@ -240,6 +240,7 @@ class Host:
         self.cond = threading.Condition()
         self.clients = {}   # addr -> session state, read by the GUI
         self.running = False
+        self.touch = lambda: None  # -> touch.TouchMouse while touch input is on
 
     def on_frame(self, data, w, h):
         """Raw BGRx frame (stride w*4) from the virtual monitor."""
@@ -271,13 +272,16 @@ class Host:
 
     def serve_discovery(self, u, port):
         reply = discovery_reply(socket.gethostname(), port, encrypted=self.tls is not None)
+        seen = None
         with u:
             while self.running:
                 try: d, addr = u.recvfrom(1024)
                 except TimeoutError: continue
                 if d.startswith(DISCOVERY_TOKEN):
                     u.sendto(reply, addr)
-                    self.log(f"{addr}: discovery, replied")
+                    if addr != seen:  # a viewer asks many times a second while its list is open
+                        self.log(f"{addr}: discovery, replied")
+                    seen = addr
                 else:  # real viewers are untested: show what they send
                     self.log(f"{addr}: unknown UDP ({len(d)} B): {d[:48]!r}")
 
@@ -342,7 +346,7 @@ class Host:
                 if t == T_PING and not st.get("pinged"):
                     st["pinged"] = True
                     self.log(f"{addr}: <- first ping, fields {list(struct.unpack_from('<4i', h, 8))}")
-                if t not in (T_ACK, T_PING):  # shortcut: diagnostic log of viewer packets, drop when protocol is settled
+                if t not in (T_ACK, T_PING, T_TOUCH):  # shortcut: diagnostic log of viewer packets, drop when protocol is settled
                     self.log(f"{addr}: <- type {t} len {n} fields {list(struct.unpack_from('<8i', h, 8))}")
                 if t == T_EVT_SETTINGS:
                     st["stream"] = struct.unpack_from("<i", h, 8)[0] == 1   # VERIFIED: 1 start / 2 stop
@@ -357,7 +361,15 @@ class Host:
                         self.cond.notify_all()
                     if st["acked"] == 1:
                         self.log(f"{addr}: viewer acknowledged the first frame")
-                elif t in (T_MOUSE, T_KEY, T_TOUCH, T_PEN, T_ROT, T_PING):
+                elif t == T_TOUCH:
+                    # VERIFIED (viewer log): x, y, picture width, height, then int16 action and int16 finger
+                    x, y, rx, ry, action, finger = struct.unpack_from("<4i2h", h, 8)
+                    if (mouse := self.touch()):
+                        mouse.event(action, finger, x, y, rx, ry)
+                    elif not st.get("touched"):
+                        st["touched"] = True
+                        self.log(f"{addr}: touch ignored, touch input is off")
+                elif t in (T_MOUSE, T_KEY, T_PEN, T_ROT, T_PING):
                     pass  # shortcut: input injection not implemented, see notes/protocol.md
                 else:
                     self.log(f"{addr}: unknown header type {t}")
@@ -371,6 +383,8 @@ class Host:
             st = self.clients.pop(addr, None)
             if st:
                 st["stream"] = None
+                if (mouse := self.touch()):
+                    mouse.reset()
                 self.log(f"{addr}: disconnected")
             sock.close()
 
@@ -503,6 +517,7 @@ def main():
     a.add_argument("--usb", action="store_true", help="also serve Android phones on a USB cable (AOAP)")
     a.add_argument("--no-h264", action="store_true", help="always send JPEG, even to viewers that ask for H.264")
     a.add_argument("--flip", action="store_true", help="turn the picture 180° (use instead of GNOME's rotation)")
+    a.add_argument("--touch", action="store_true", help="let viewers control the mouse by touch (KDE Plasma 6.5+)")
     o = a.parse_args()
     from gi.repository import GLib
     from capture import H264Encoder, VirtualMonitor, h264_encoder_name
@@ -516,8 +531,9 @@ def main():
     if o.usb:
         import usb_aoap
         threading.Thread(target=usb_aoap.watch, args=(host, print), daemon=True).start()
-    vm = VirtualMonitor(o.width, o.height, o.fps, host.on_frame, o.flip)
+    vm = VirtualMonitor(o.width, o.height, o.fps, host.on_frame, o.flip, touch=o.touch)
     vm.start()
+    host.touch = lambda: getattr(vm, "touch", None)
     print(f"spacedesk host on :{o.port}, virtual monitor {o.width}x{o.height}")
     try:
         GLib.MainLoop().run()

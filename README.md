@@ -102,7 +102,7 @@ To use a device upside down, turn on **Flip (180°)** in the app and leave the d
 
 ## Limitations
 
-- Touch, pen, mouse and keyboard input from the device are not implemented yet (display only).
+- Touch input works on KDE Plasma 6.5+ only (off by default, as mouse: tap, drag, hold, two-finger scroll). Pen, mouse and keyboard input from the device are not implemented yet.
 - KDE Plasma (Wayland): KDE asks for permission each time the server starts (before Plasma 6.6, pick "New Virtual Output"). The monitor is 1920x1080 and scaled to the device. wlroots compositors are not supported yet.
 - No audio; no iPhone/iPad USB mode; only 180° rotation (no portrait).
 - Tested with Android devices only.

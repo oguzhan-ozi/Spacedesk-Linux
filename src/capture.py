@@ -9,6 +9,8 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst
 
+from touch import TouchMouse
+
 Gst.init(None)
 MUTTER = "org.gnome.Mutter.ScreenCast"
 
@@ -113,16 +115,19 @@ class PortalMonitor:
     asks the user for permission each time the server starts. The virtual monitor is created once, at the size KDE
     picks, and the picture is scaled to each viewer, so a viewer's own resolution never triggers a second question."""
     BUS, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
-    CAST = "org.freedesktop.portal.ScreenCast"
+    CAST, REMOTE = "org.freedesktop.portal.ScreenCast", "org.freedesktop.portal.RemoteDesktop"
 
-    def __init__(self, width, height, fps, on_frame, flip=False):
+    def __init__(self, width, height, fps, on_frame, flip=False, touch=False):
+        """touch: also ask KDE for permission to move the mouse; self.touch is then a TouchMouse, or None if this
+        Plasma cannot (needs 6.5: a virtual monitor and input in one session)."""
+        self.want_touch, self.touch = touch, None
         self.w, self.h, self.fps, self.on_frame, self.flip = width, height, fps, on_frame, flip
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.pipeline = self.session = self.node = self._watch = self._last = None
         self._info = ""
         self._n, self._cancelled = 0, False
 
-    def _request(self, method, sig, *args, **opts):
+    def _request(self, method, sig, *args, iface=CAST, **opts):
         """Portal call, then wait for its Response signal (the main loop keeps running while the user decides)."""
         self._n += 1
         token, answer = f"spacedesk{os.getpid()}_{id(self)}_{self._n}", []
@@ -131,7 +136,7 @@ class PortalMonitor:
                                         Gio.DBusSignalFlags.NONE, lambda *a: answer.append(a[5].unpack()))
         try:
             opts["handle_token"] = GLib.Variant("s", token)
-            self.bus.call_sync(self.BUS, self.PATH, self.CAST, method, GLib.Variant(sig, (*args, opts)), None,
+            self.bus.call_sync(self.BUS, self.PATH, iface, method, GLib.Variant(sig, (*args, opts)), None,
                                Gio.DBusCallFlags.NONE, -1, None)
             while not answer and not self._cancelled:
                 GLib.MainContext.default().iteration(True)
@@ -151,12 +156,19 @@ class PortalMonitor:
         # Plasma 6.6+ offers type 4 (virtual). Older ones only announce 1|2, but list "New Virtual Output" among the
         # monitors, so ask for a monitor there and let the user pick it.
         types = 4 if types & 4 else 1
+        remote = self.want_touch and types == 4
+        owner = self.REMOTE if remote else self.CAST
         try:
-            self.session = self._request("CreateSession", "(a{sv})", session_handle_token=GLib.Variant(
+            self.session = self._request("CreateSession", "(a{sv})", iface=owner, session_handle_token=GLib.Variant(
                 "s", f"spacedesk{os.getpid()}_{id(self)}"))["session_handle"]
+            if remote:
+                self._request("SelectDevices", "(oa{sv})", self.session, iface=owner, types=GLib.Variant("u", 2))  # pointer
             self._request("SelectSources", "(oa{sv})", self.session, types=GLib.Variant("u", types),
                           multiple=GLib.Variant("b", False), cursor_mode=GLib.Variant("u", 2))  # 2 embedded
-            self.node = self._request("Start", "(osa{sv})", self.session, "")["streams"][0][0]
+            answer = self._request("Start", "(osa{sv})", self.session, "", iface=owner)
+            self.node, props = answer["streams"][0]
+            if remote and answer.get("devices", 0) & 2:
+                self.touch = TouchMouse(self, *props.get("size", (1920, 1080)), self.flip)
         except (ValueError, KeyError, IndexError, GLib.Error):
             self.stop()
             raise
@@ -182,6 +194,22 @@ class PortalMonitor:
         self.pipeline.get_by_name("sink").connect("new-sample", self._sample)
         self.pipeline.set_state(Gst.State.PLAYING)
         self._watch = GLib.timeout_add(1000, self._check)
+
+    def _notify(self, method, sig, *args):
+        session = self.session
+        if session:  # no reply wanted: input must not wait for a round trip
+            self.bus.call(self.BUS, self.PATH, self.REMOTE, method, GLib.Variant(f"(oa{{sv}}{sig})", (session, {}, *args)),
+                          None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def move(self, x, y):
+        self._notify("NotifyPointerMotionAbsolute", "udd", self.node, x, y)
+
+    def button(self, code, pressed):
+        self._notify("NotifyPointerButton", "iu", code, int(pressed))
+
+    def scroll(self, dx, dy):
+        """The content follows the fingers. KDE turns the vertical direction around, the horizontal one not."""
+        self._notify("NotifyPointerAxis", "dd", -dx, dy)
 
     def _disconnect(self):
         if self._watch:
@@ -236,6 +264,9 @@ class PortalMonitor:
 
     def stop(self):
         self._cancelled = True
+        if self.touch:
+            self.touch.reset()
+            self.touch = None
         self._disconnect()
         if self.session:
             session, self.session = self.session, None
@@ -246,10 +277,10 @@ class PortalMonitor:
                 pass  # already closed from the KDE panel
 
 
-def VirtualMonitor(*args, **kw):
+def VirtualMonitor(*args, touch=False, **kw):
     """The monitor class for the running desktop."""
     kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
-    return (PortalMonitor if kde else MutterMonitor)(*args, **kw)
+    return PortalMonitor(*args, touch=touch, **kw) if kde else MutterMonitor(*args, **kw)
 
 
 def h264_encoder_name():

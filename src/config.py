@@ -14,7 +14,7 @@ _CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 FILE = _CONF / "spacedesk-linux" / "config.json"
 AUTOSTART = _CONF / "autostart" / f"{APP_ID}.desktop"
 
-DEFAULTS = {"language": "auto", "run_in_background": True}
+DEFAULTS = {"language": "auto", "run_in_background": True, "touch": False}
 
 
 def load():

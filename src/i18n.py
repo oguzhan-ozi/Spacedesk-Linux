@@ -17,6 +17,9 @@ _ = {
   jpeg_quality="JPEG quality", port="Port (TCP + UDP discovery)",
   h264_sub="H.264 instead of JPEG when the device asks for it (much less data)",
   flip="Flip (180°)", flip_sub="Use this instead of rotating in GNOME Settings; GNOME's rotation leaves traces in the picture",
+  touch="Touch input", touch_sub="Tap, drag, hold for right click, two fingers to scroll. Anyone who can connect can "
+  "then control this computer: use a password or USB",
+  l_touch_on="Touch input on", l_touch_no="Touch input needs KDE Plasma 6.5 or newer; showing the picture only",
   security="Security", security_desc="When on, the phone asks for the password and the connection is encrypted with TLS. "
   "Password: an even number of 0-9 / A-F characters.",
   pw_on="Password protection and encryption", password="Password", new_pw="Generate a new password",
