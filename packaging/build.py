@@ -14,8 +14,8 @@ from config import APP_ID, __version__ as VERSION  # noqa: E402
 from usb_aoap import UDEV_RULE  # noqa: E402
 
 NAME = "spacedesk-linux"
-SUMMARY = "Use Android phones and tablets as extra monitors on GNOME (unofficial spacedesk server)"
-DESC = ("Creates a virtual monitor on GNOME/Wayland and streams it to the spacedesk Android viewer over Wi-Fi "
+SUMMARY = "Use Android phones and tablets as extra monitors on GNOME or KDE Plasma (unofficial spacedesk server)"
+DESC = ("Creates a virtual monitor on GNOME or KDE Plasma (Wayland) and streams it to the spacedesk Android viewer over Wi-Fi "
         "or a USB cable, with H.264 (NVENC/OpenH264) or JPEG. Runs in the background with a tray icon. "
         "Unofficial, not affiliated with datronicsoft.")
 LICENSE = "MIT"

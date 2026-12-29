@@ -228,8 +228,8 @@ class Window(Adw.ApplicationWindow):
         try:
             self.vm.resize(w, h)
             self.log(t("l_resized", w=w, h=h))
-        except GLib.Error as e:
-            self.log(t("e_resize", e=e.message))
+        except (ValueError, GLib.Error) as e:
+            self.log(t("e_resize", e=getattr(e, "message", e)))
 
     @staticmethod
     def new_password():

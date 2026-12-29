@@ -1,8 +1,8 @@
-"""Mutter virtual monitor (ScreenCast RecordVirtual) -> PipeWire -> raw BGRx frames (the host JPEG-encodes them).
+"""Virtual monitor (Mutter ScreenCast RecordVirtual, or KDE through the portal) -> PipeWire -> raw BGRx frames (the host JPEG-encodes them).
 
-Wayland-native: no kernel module, no X11. Needs GNOME/Mutter + PipeWire + GStreamer.
+Wayland-native: no kernel module, no X11. Needs GNOME or KDE Plasma + PipeWire + GStreamer.
 """
-import time
+import os, time
 
 import gi
 
@@ -18,7 +18,7 @@ def _call(bus, path, iface, method, args, sig):
                          None, Gio.DBusCallFlags.NONE, -1, None)
 
 
-class VirtualMonitor:
+class MutterMonitor:
     """Creates a virtual monitor of w x h and calls on_frame(bgrx_bytes, w, h) per captured frame (stride w*4).
     flip: turn the picture 180° here. Use this instead of GNOME's own rotation, which leaves stale pieces of earlier
     frames in a rotated virtual monitor's stream (observed GNOME 51: ~19% of frames with a moving window)."""
@@ -91,6 +91,132 @@ class VirtualMonitor:
             self.stop()
             self.w, self.h = width, height
             self.start()
+
+
+class PortalMonitor:
+    """Same interface as MutterMonitor, for KDE Plasma (Wayland), through the desktop's own screen-share portal: KDE
+    asks the user for permission each time the server starts. The virtual monitor is created once, at the size KDE
+    picks, and the picture is scaled to each viewer, so a viewer's own resolution never triggers a second question."""
+    BUS, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+    CAST = "org.freedesktop.portal.ScreenCast"
+
+    def __init__(self, width, height, fps, on_frame, flip=False):
+        self.w, self.h, self.fps, self.on_frame, self.flip = width, height, fps, on_frame, flip
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.pipeline = self.session = self.node = self._watch = None
+        self._n, self._cancelled = 0, False
+
+    def _request(self, method, sig, *args, **opts):
+        """Portal call, then wait for its Response signal (the main loop keeps running while the user decides)."""
+        self._n += 1
+        token, answer = f"spacedesk{os.getpid()}_{id(self)}_{self._n}", []
+        path = f"{self.PATH}/request/{self.bus.get_unique_name()[1:].replace('.', '_')}/{token}"
+        sub = self.bus.signal_subscribe(self.BUS, "org.freedesktop.portal.Request", "Response", path, None,
+                                        Gio.DBusSignalFlags.NONE, lambda *a: answer.append(a[5].unpack()))
+        try:
+            opts["handle_token"] = GLib.Variant("s", token)
+            self.bus.call_sync(self.BUS, self.PATH, self.CAST, method, GLib.Variant(sig, (*args, opts)), None,
+                               Gio.DBusCallFlags.NONE, -1, None)
+            while not answer and not self._cancelled:
+                GLib.MainContext.default().iteration(True)
+        finally:
+            self.bus.signal_unsubscribe(sub)
+        if self._cancelled or answer[0][0] == 1:
+            raise ValueError("screen sharing was not allowed")
+        if answer[0][0] != 0:
+            raise ValueError("the desktop could not share the virtual monitor")
+        return answer[0][1]
+
+    def start(self):
+        self._cancelled = False
+        types = self.bus.call_sync(self.BUS, self.PATH, "org.freedesktop.DBus.Properties", "Get",
+                                   GLib.Variant("(ss)", (self.CAST, "AvailableSourceTypes")), None,
+                                   Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+        # Plasma 6.6+ offers type 4 (virtual). Older ones only announce 1|2, but list "New Virtual Output" among the
+        # monitors, so ask for a monitor there and let the user pick it.
+        types = 4 if types & 4 else 1
+        try:
+            self.session = self._request("CreateSession", "(a{sv})", session_handle_token=GLib.Variant(
+                "s", f"spacedesk{os.getpid()}_{id(self)}"))["session_handle"]
+            self._request("SelectSources", "(oa{sv})", self.session, types=GLib.Variant("u", types),
+                          multiple=GLib.Variant("b", False), cursor_mode=GLib.Variant("u", 2))  # 2 embedded
+            self.node = self._request("Start", "(osa{sv})", self.session, "")["streams"][0][0]
+        except (ValueError, KeyError, IndexError, GLib.Error):
+            self.stop()
+            raise
+        self._connect()
+
+    def _connect(self):
+        ret, fds = self.bus.call_with_unix_fd_list_sync(
+            self.BUS, self.PATH, self.CAST, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (self.session, {})), None,
+            Gio.DBusCallFlags.NONE, -1, None, None)
+        self.fd = fds.get(ret.unpack()[0])
+        # KWin sends frames on damage only and at its own size; the host paces each viewer to its FPS
+        self.pipeline = Gst.parse_launch(
+            f"pipewiresrc fd={self.fd} path={self.node} ! video/x-raw ! videoconvert ! videoscale add-borders=true "
+            f"! capsfilter name=size caps={self._caps()} "
+            f"{'! videoflip method=rotate-180 ' if self.flip else ''}"
+            f"! appsink name=sink emit-signals=true sync=false max-buffers=1 drop=true")
+        self.pipeline.get_by_name("sink").connect("new-sample", self._sample)
+        self.pipeline.set_state(Gst.State.PLAYING)
+        self._watch = GLib.timeout_add(1000, self._check)
+
+    def _disconnect(self):
+        if self._watch:
+            GLib.source_remove(self._watch)
+            self._watch = None
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+            os.close(self.fd)
+
+    def _check(self):
+        """A layout change can break the stream: connect again. Fails, and stops trying, once sharing was ended."""
+        if not self.pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
+            return True
+        self._watch = None
+        self._disconnect()
+        try:
+            self._connect()
+        except GLib.Error:
+            pass
+        return False
+
+    def _caps(self):
+        return f"video/x-raw,format=BGRx,width={self.w},height={self.h},pixel-aspect-ratio=1/1"
+
+    def _sample(self, sink):
+        sample = sink.emit("pull-sample")
+        size = sample.get_caps().get_structure(0)  # the frame's own size: it may predate a resize
+        ok, info = sample.get_buffer().map(Gst.MapFlags.READ)
+        if ok:
+            self.on_frame(bytes(info.data), size.get_value("width"), size.get_value("height"))
+            sample.get_buffer().unmap(info)
+        return Gst.FlowReturn.OK
+
+    def resize(self, width, height):
+        """Only the scaler changes; the monitor and its stream stay, so KDE does not ask again."""
+        if (width, height) != (self.w, self.h):
+            self.w, self.h = width, height
+            if self.pipeline:
+                self.pipeline.get_by_name("size").set_property("caps", Gst.Caps.from_string(self._caps()))
+
+    def stop(self):
+        self._cancelled = True
+        self._disconnect()
+        if self.session:
+            session, self.session = self.session, None
+            try:
+                self.bus.call_sync(self.BUS, session, "org.freedesktop.portal.Session", "Close", None, None,
+                                   Gio.DBusCallFlags.NONE, 3000, None)
+            except GLib.Error:
+                pass  # already closed from the KDE panel
+
+
+def VirtualMonitor(*args, **kw):
+    """The monitor class for the running desktop."""
+    kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    return (PortalMonitor if kde else MutterMonitor)(*args, **kw)
 
 
 def h264_encoder_name():
