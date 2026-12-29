@@ -27,6 +27,9 @@ ACK_SLOW_S, ACK_FAST_S, Q_MIN = 0.15, 0.06, 20
 # Observed: a hardware H.264 decoder can hold back its first pictures until more input arrives. A still screen sends no
 # more frames, so the viewer stayed black; after each change the last picture is sent this many times more (tiny P frames).
 H264_REPEATS = 20
+# Observed: the viewer can miss the first key frame while it sets up its decoder, and then shows only the parts that
+# change, on black. So complete pictures are sent again this many seconds after the start, then every KEY_EVERY_S.
+KEY_AT_S, KEY_EVERY_S = (0.5, 1.5, 3, 6), 10
 PING_IDLE_S = 2                   # GUESS: Windows' idle interval comes from a notification, value not found
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"        # VERIFIED (RFC 6455)
 PSK_PAD = "1A" * 16               # VERIFIED: 0x1403ffd18, appended to the password at 0x14008cbb8
@@ -371,6 +374,11 @@ class Host:
                 self.log(f"{addr}: disconnected")
             sock.close()
 
+    @staticmethod
+    def key_due(st):
+        """Is it time for another complete picture? (H.264 only; a still screen gets just the first few.)"""
+        return bool(st["h264"] and st.get("keys") and time.monotonic() >= st["keys"][0])
+
     def stats(self, st, info):
         """One log line per 5 s of streaming, to see which step is slow."""
         now = time.monotonic()
@@ -405,7 +413,7 @@ class Host:
                     sent_at = time.monotonic()
                 with self.cond:
                     # a frame from a monitor of another size (before/while resizing) is never sent
-                    ready = lambda: (self.frame and (self.seq != last or st["idr"] or st.get("repeat")) and self.frame[1:] == st["size"])
+                    ready = lambda: (self.frame and (self.seq != last or st["idr"] or st.get("repeat") or self.key_due(st)) and self.frame[1:] == st["size"])
                     if not self.cond.wait_for(lambda: st["stream"] is None or (st["stream"] and ready() and st["sent"] - st["acked"] < self.window), timeout=1):
                         if st["sent"] - st["acked"] >= self.window:
                             st["acked"] = st["sent"]  # like WaitForAcknowledge (0x1400f0660): on timeout, go on
@@ -424,7 +432,14 @@ class Host:
                     frame = frame.bytes()
                 band = ((None if frame is st.get("prev") else (0, h)) if in_gst and st["h264"]
                         else dirty_rows(st.get("prev"), frame, w * 4))
-                if band is not None:
+                key = self.key_due(st)
+                if not key and st["h264"] and band is not None and not st.get("keys"):
+                    key = time.monotonic() >= st.get("key_last", 0) + KEY_EVERY_S
+                if key and st.get("enc") and not st["idr"]:
+                    st["enc"].force_key()
+                    st["keys"], st["key_last"] = st.get("keys", [])[1:], time.monotonic()
+                    st["repeat"] = H264_REPEATS
+                elif band is not None:
                     st["repeat"] = H264_REPEATS if st["h264"] else 0
                 elif st.get("repeat"):
                     st["repeat"] -= 1
@@ -443,6 +458,7 @@ class Host:
                             st["h264"], st["enc"], st["prev"] = False, None, None
                             continue
                         st["enc_size"], st["idr"] = (w, h), False
+                        st["keys"] = [time.monotonic() + s for s in KEY_AT_S]
                     if st["enc_q"] != st["quality"]:
                         enc.set_quality(st["quality"])
                         st["enc_q"] = st["quality"]

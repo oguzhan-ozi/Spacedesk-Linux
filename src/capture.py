@@ -284,7 +284,8 @@ class H264Encoder:
                f"rc-mode=constqp repeat-sequence-header=true ! video/x-h264,profile=main"
                if name == "nvh264enc" else
                f"x264enc name=enc tune=zerolatency speed-preset=ultrafast bframes=0 ref=1 key-int-max={fps * 10} "
-               f"vbv-buf-capacity=200 ! video/x-h264,profile=constrained-baseline"
+               # observed: the Android viewer shows only the first slice of a picture, so one thread = one slice
+               f"threads=1 sliced-threads=false aud=false vbv-buf-capacity=200 ! video/x-h264,profile=constrained-baseline"
                if name == "x264enc" else
                f"{name} name=enc rate-control=cqp b-frames=0 ref-frames=1 target-usage=7 "
                f"key-int-max={min(fps * 10, 1024)} ! video/x-h264,profile=main"
@@ -335,7 +336,12 @@ class H264Encoder:
         data = bytes(info.data) if ok else None
         if ok:
             buf.unmap(info)
-        return fix_sps_in_au(data) if data else data
+        return fix_sps_in_au(plain_au(data)) if data else data
+
+    def force_key(self):
+        """The next frame is a complete picture (IDR with SPS/PPS)."""
+        self.sink.send_event(Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, Gst.Structure.new_from_string(
+            "GstForceKeyUnit, all-headers=(boolean)true, count=(uint)0")))
 
     def close(self):
         self.pipeline.set_state(Gst.State.NULL)
@@ -439,6 +445,16 @@ def fix_sps_in_au(au):
         nal = au[j + 3:end]
         out += b"\0\0\0\1" + (fix_sps(nal) if nal[0] & 0x1F == 7 else nal)
     return bytes(out)
+
+
+def plain_au(au):
+    """Only what the viewer needs: SPS, PPS and the picture. Encoders differ in extras (AUD, SEI)."""
+    starts = _starts(au)
+    if all(au[j + 3] & 0x1F in (1, 5, 7, 8) for j in starts):
+        return au
+    ends = starts[1:] + [len(au)]
+    return b"".join(b"\0\0\0\1" + au[j + 3:e].rstrip(b"\0") for j, e in zip(starts, ends)
+                    if au[j + 3] & 0x1F in (1, 5, 7, 8))
 
 
 def _starts(au):
